@@ -1,0 +1,794 @@
+import React, { useState } from 'react';
+import { Upload, FileText, AlertCircle, Download, CheckCircle } from 'lucide-react';
+import * as XLSX from 'xlsx';
+import Papa from 'papaparse';
+
+export default function InvoiceComparator() {
+  const [invoiceFiles, setInvoiceFiles] = useState([]);
+  const [masterFile, setMasterFile] = useState(null);
+  const [invoicesData, setInvoicesData] = useState([]);
+  const [masterData, setMasterData] = useState([]);
+  const [reconciliationResults, setReconciliationResults] = useState([]);
+  const [loading, setLoading] = useState(false);
+  const [error, setError] = useState('');
+  const [processLog, setProcessLog] = useState([]);
+
+  const addLog = (message) => {
+    setProcessLog(prev => [...prev, `${new Date().toLocaleTimeString()}: ${message}`]);
+  };
+
+  const parseCSVFile = async (file) => {
+    return new Promise((resolve, reject) => {
+      Papa.parse(file, {
+        header: true,
+        dynamicTyping: true,
+        skipEmptyLines: true,
+        complete: (results) => {
+          resolve(results.data);
+        },
+        error: (error) => {
+          reject(error);
+        }
+      });
+    });
+  };
+
+  const parseExcelFile = async (file) => {
+    return new Promise((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onload = (e) => {
+        try {
+          const data = new Uint8Array(e.target.result);
+          const workbook = XLSX.read(data, { type: 'array' });
+          
+          // Look for specific tabs
+          const invTab = workbook.SheetNames.find(name => 
+            /inv|invoice|ci/i.test(name)
+          );
+          const plTab = workbook.SheetNames.find(name => 
+            /pl|packing|packing list/i.test(name)
+          );
+
+          const result = {};
+          
+          if (invTab) {
+            const sheet = workbook.Sheets[invTab];
+            let data = XLSX.utils.sheet_to_json(sheet, { defval: '', raw: false, header: 1 });
+            
+            addLog(`Invoice tab raw data rows: ${data.length}`);
+            
+            // Find the actual header row (skip template warnings)
+            let headerRowIndex = -1;
+            for (let i = 0; i < Math.min(10, data.length); i++) {
+              const row = data[i];
+              if (!row || row.length === 0) continue;
+              
+              // Check if this row has typical header keywords
+              const rowStr = row.join('|').toLowerCase();
+              if (rowStr.includes('po #') || rowStr.includes('po#') || 
+                  (rowStr.includes('product') && rowStr.includes('id')) ||
+                  rowStr.includes('fob per unit')) {
+                headerRowIndex = i;
+                addLog(`Found Invoice header at row ${i + 1}: ${row.slice(0, 3).join(', ')}`);
+                break;
+              }
+            }
+            
+            if (headerRowIndex >= 0) {
+              // Convert to JSON using the found header row
+              const headers = data[headerRowIndex];
+              const rows = data.slice(headerRowIndex + 1);
+              result.invoice = rows.map(row => {
+                const obj = {};
+                headers.forEach((header, idx) => {
+                  if (header) obj[header] = row[idx] || '';
+                });
+                return obj;
+              }).filter(row => Object.values(row).some(val => val !== ''));
+              
+              addLog(`Invoice tab processed: ${result.invoice.length} data rows`);
+            } else {
+              addLog(`WARNING: Could not find Invoice header row`);
+              result.invoice = [];
+            }
+          }
+          
+          if (plTab) {
+            const sheet = workbook.Sheets[plTab];
+            let data = XLSX.utils.sheet_to_json(sheet, { defval: '', raw: false, header: 1 });
+            
+            addLog(`Packing List raw data rows: ${data.length}`);
+            
+            // Find the actual header row
+            let headerRowIndex = -1;
+            for (let i = 0; i < Math.min(10, data.length); i++) {
+              const row = data[i];
+              if (!row || row.length === 0) continue;
+              
+              const rowStr = row.join('|').toLowerCase();
+              if (rowStr.includes('carton #') || rowStr.includes('carton#') ||
+                  (rowStr.includes('po') && rowStr.includes('product')) ||
+                  rowStr.includes('destination')) {
+                headerRowIndex = i;
+                addLog(`Found Packing List header at row ${i + 1}: ${row.slice(0, 3).join(', ')}`);
+                break;
+              }
+            }
+            
+            if (headerRowIndex >= 0) {
+              // Convert to JSON using the found header row
+              const headers = data[headerRowIndex];
+              const rows = data.slice(headerRowIndex + 1);
+              result.packingList = rows.map(row => {
+                const obj = {};
+                headers.forEach((header, idx) => {
+                  if (header) obj[header] = row[idx] || '';
+                });
+                return obj;
+              }).filter(row => Object.values(row).some(val => val !== ''));
+              
+              addLog(`Packing List processed: ${result.packingList.length} data rows`);
+            } else {
+              addLog(`WARNING: Could not find Packing List header row`);
+              result.packingList = [];
+            }
+          }
+
+          // If no specific tabs found, use first sheet
+          if (!invTab && !plTab && workbook.SheetNames.length > 0) {
+            const firstSheet = workbook.Sheets[workbook.SheetNames[0]];
+            result.invoice = XLSX.utils.sheet_to_json(firstSheet, { defval: '', raw: false });
+            addLog(`No specific tabs found. Using first sheet: ${workbook.SheetNames[0]}`);
+          }
+          
+          resolve(result);
+        } catch (err) {
+          reject(err);
+        }
+      };
+      reader.onerror = reject;
+      reader.readAsArrayBuffer(file);
+    });
+  };
+
+  const parsePDFFile = async (file) => {
+    try {
+      const arrayBuffer = await file.arrayBuffer();
+      const uint8Array = new Uint8Array(arrayBuffer);
+      
+      let text = '';
+      for (let i = 0; i < uint8Array.length; i++) {
+        if (uint8Array[i] >= 32 && uint8Array[i] <= 126) {
+          text += String.fromCharCode(uint8Array[i]);
+        } else if (uint8Array[i] === 10 || uint8Array[i] === 13) {
+          text += '\n';
+        }
+      }
+      
+      const lines = text.split('\n').filter(line => line.trim().length > 3);
+      const data = [];
+      
+      for (let i = 0; i < lines.length; i++) {
+        const line = lines[i].trim();
+        
+        if (line.includes('obj') || line.includes('endobj') || line.includes('stream')) continue;
+        
+        const numberMatches = line.match(/[\d,]+\.?\d*/g);
+        if (numberMatches && numberMatches.length >= 2) {
+          const firstNumberIndex = line.search(/\d/);
+          if (firstNumberIndex > 5) {
+            const productText = line.substring(0, firstNumberIndex).trim();
+            if (productText.length > 2) {
+              const row = {
+                'Product': productText,
+                'Size': '',
+                'Quantity': numberMatches[0]?.replace(/,/g, '') || '',
+                'Price (FOB)': numberMatches[1]?.replace(/,/g, '') || ''
+              };
+              data.push(row);
+            }
+          }
+        }
+      }
+      
+      addLog(`PDF parsed: ${data.length} products extracted`);
+      return { invoice: data };
+    } catch (err) {
+      throw new Error(`PDF parsing failed: ${err.message}`);
+    }
+  };
+
+  const findColumn = (row, possibleNames) => {
+    const keys = Object.keys(row);
+    for (const key of keys) {
+      const normalizedKey = key.toLowerCase().trim().replace(/\s+/g, '');
+      for (const name of possibleNames) {
+        const normalizedName = name.toLowerCase().trim().replace(/\s+/g, '');
+        if (normalizedKey.includes(normalizedName) || normalizedName.includes(normalizedKey)) {
+          return key;
+        }
+      }
+    }
+    return null;
+  };
+
+  const normalizeValue = (val) => {
+    if (val === null || val === undefined || val === '') return '';
+    return val.toString().trim().replace(/\s+/g, ' ');
+  };
+
+  const handleInvoicesUpload = async (files) => {
+    setError('');
+    setLoading(true);
+    setProcessLog([]);
+    
+    try {
+      const fileArray = Array.from(files);
+      const parsedData = [];
+
+      for (const file of fileArray) {
+        addLog(`Processing ${file.name}...`);
+        const fileExt = file.name.split('.').pop().toLowerCase();
+        
+        if (fileExt === 'xlsx' || fileExt === 'xls') {
+          const data = await parseExcelFile(file);
+          parsedData.push({ fileName: file.name, data, type: 'excel' });
+        } else if (fileExt === 'csv') {
+          const data = await parseCSVFile(file);
+          parsedData.push({ fileName: file.name, data: { invoice: data }, type: 'csv' });
+          addLog(`CSV parsed: ${data.length} rows`);
+        } else if (fileExt === 'pdf') {
+          const data = await parsePDFFile(file);
+          parsedData.push({ fileName: file.name, data, type: 'pdf' });
+        } else {
+          throw new Error(`Unsupported file format: ${file.name}`);
+        }
+      }
+
+      setInvoiceFiles(fileArray);
+      setInvoicesData(parsedData);
+      addLog(`✓ Successfully loaded ${parsedData.length} invoice file(s)`);
+    } catch (err) {
+      setError(err.message);
+      addLog(`✗ Error: ${err.message}`);
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  const handleMasterUpload = async (file) => {
+    setError('');
+    setLoading(true);
+    
+    try {
+      addLog(`Processing master file: ${file.name}...`);
+      const fileExt = file.name.split('.').pop().toLowerCase();
+      
+      if (fileExt === 'xlsx' || fileExt === 'xls') {
+        const data = new Uint8Array(await file.arrayBuffer());
+        const workbook = XLSX.read(data, { type: 'array' });
+        const firstSheet = workbook.Sheets[workbook.SheetNames[0]];
+        const jsonData = XLSX.utils.sheet_to_json(firstSheet, { defval: '', raw: false });
+        
+        setMasterFile(file);
+        setMasterData(jsonData);
+        addLog(`✓ Master file loaded: ${jsonData.length} rows`);
+      } else {
+        throw new Error('Master file must be Excel format');
+      }
+    } catch (err) {
+      setError(err.message);
+      addLog(`✗ Error: ${err.message}`);
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  const reconcileData = () => {
+    setError('');
+    setReconciliationResults([]);
+    setProcessLog([]);
+
+    if (invoicesData.length === 0 || masterData.length === 0) {
+      setError('Please upload both invoice files and master Excel file');
+      return;
+    }
+
+    addLog('Starting reconciliation...');
+    const allResults = [];
+
+    invoicesData.forEach(invoiceFile => {
+      addLog(`Processing ${invoiceFile.fileName}...`);
+      const results = [];
+      
+      // Extract data from invoice based on type
+      let invoiceItems = [];
+      
+      if (invoiceFile.type === 'pdf') {
+        // PDF: Product, Size, Quantity, Price (FOB)
+        invoiceItems = (invoiceFile.data.invoice || []).map(row => ({
+          po: '',
+          productId: row['Product'] || '',
+          size: row['Size'] || '',
+          qty: row['Quantity'] || '',
+          fob: row['Price (FOB)'] || ''
+        }));
+      } else {
+        // Excel/CSV: Get from Invoice and Packing List tabs
+        const invData = invoiceFile.data.invoice || [];
+        const plData = invoiceFile.data.packingList || [];
+        
+        if (plData.length > 0) {
+          // Log column names from first row
+          if (plData[0]) {
+            addLog(`PL Columns: ${Object.keys(plData[0]).join(', ')}`);
+          }
+          
+          // Packing List has sizes as columns (OS, XS, S, M, L, XL, XXL)
+          // We need to get FOB from Invoice tab
+          const fobMap = new Map();
+          invData.forEach(invRow => {
+            const productCol = findColumn(invRow, ['product id', 'productid', 'product', 'style']);
+            const fobCol = findColumn(invRow, ['fob per unit (usd)', 'fob per unit', 'fobperunit', 'fob', 'unit price', 'unitprice', 'price']);
+            if (productCol && fobCol && invRow[productCol]) {
+              fobMap.set(normalizeValue(invRow[productCol]), invRow[fobCol]);
+            }
+          });
+          
+          addLog(`FOB Map created with ${fobMap.size} products from Invoice tab`);
+          
+          // Size columns to look for
+          const sizeColumns = ['OS', 'XS', 'S', 'M', 'L', 'XL', 'XXL', '2XL', '3XL'];
+          
+          plData.forEach((row, idx) => {
+            const poCol = findColumn(row, ['po #', 'po#', 'po', 'ponumber', 'po number']);
+            const productCol = findColumn(row, ['product id', 'productid', 'product', 'style']);
+            
+            const po = row[poCol] || '';
+            const productId = row[productCol] || '';
+            const fob = fobMap.get(normalizeValue(productId)) || '';
+            
+            if (idx === 0) {
+              addLog(`PL Format: Each size is a column. PO="${poCol}", Product="${productCol}"`);
+            }
+            
+            // For each size column that exists and has a value
+            Object.keys(row).forEach(colName => {
+              const upperCol = colName.toUpperCase().trim();
+              if (sizeColumns.includes(upperCol)) {
+                const qty = row[colName];
+                if (qty && qty !== '' && qty !== '0' && parseFloat(qty) > 0) {
+                  invoiceItems.push({
+                    po: po,
+                    productId: productId,
+                    size: upperCol,
+                    qty: qty,
+                    fob: fob
+                  });
+                  
+                  if (invoiceItems.length <= 5) {
+                    addLog(`  Row ${idx + 1}: PO="${po}", Style="${productId}", Size="${upperCol}", Qty="${qty}", FOB="${fob}"`);
+                  }
+                }
+              }
+            });
+          });
+        } else if (invData.length > 0) {
+          // Log column names from first row
+          if (invData[0]) {
+            addLog(`Invoice Columns: ${Object.keys(invData[0]).join(', ')}`);
+          }
+          
+          // Use Invoice data
+          invData.forEach((row, idx) => {
+            const poCol = findColumn(row, ['po #', 'po#', 'po', 'ponumber', 'po number']);
+            const productCol = findColumn(row, ['product id', 'productid', 'product', 'style']);
+            const qtyCol = findColumn(row, ['qty', 'quantity', 'unit']);
+            const fobCol = findColumn(row, ['fob per unit (usd)', 'fob per unit', 'fobperunit', 'fob', 'unit price', 'unitprice', 'price']);
+            const sizeCol = findColumn(row, ['size', 'sizes']);
+            
+            if (idx === 0) {
+              addLog(`Invoice Mapping: PO="${poCol}", Product="${productCol}", Qty="${qtyCol}", FOB="${fobCol}", Size="${sizeCol}"`);
+            }
+            
+            invoiceItems.push({
+              po: row[poCol] || '',
+              productId: row[productCol] || '',
+              size: row[sizeCol] || '',
+              qty: row[qtyCol] || '',
+              fob: row[fobCol] || ''
+            });
+          });
+        }
+      }
+
+      addLog(`Extracted ${invoiceItems.length} items from invoice`);
+
+      // Aggregate invoice items by PO + Style + Size (sum quantities)
+      const aggregatedItems = new Map();
+      invoiceItems.forEach(item => {
+        const key = `${normalizeValue(item.po)}_${normalizeValue(item.productId)}_${normalizeValue(item.size)}`;
+        
+        if (aggregatedItems.has(key)) {
+          const existing = aggregatedItems.get(key);
+          const existingQty = parseFloat(normalizeValue(existing.qty).replace(/[^0-9.-]/g, '')) || 0;
+          const newQty = parseFloat(normalizeValue(item.qty).replace(/[^0-9.-]/g, '')) || 0;
+          existing.qty = (existingQty + newQty).toString();
+        } else {
+          aggregatedItems.set(key, { ...item });
+        }
+      });
+      
+      const finalInvoiceItems = Array.from(aggregatedItems.values());
+      addLog(`Aggregated to ${finalInvoiceItems.length} unique style-size combinations`);
+
+      // Create master data map - using style and size as key
+      const masterMap = new Map();
+      
+      // Log master columns
+      if (masterData.length > 0 && masterData[0]) {
+        addLog(`Master Columns: ${Object.keys(masterData[0]).join(', ')}`);
+      }
+      
+      masterData.forEach((row, idx) => {
+        const prodNoCol = findColumn(row, ['prodnocompany', 'prodno', 'po']);
+        const styleCol = findColumn(row, ['style', 'product']);
+        const fobCol = findColumn(row, ['fobcost', 'fob']);
+        const sizeCol = findColumn(row, ['size']);
+        const qtyCol = findColumn(row, ['shippedqty', 'shipped', 'quantity', 'qty']);
+        
+        if (idx === 0) {
+          addLog(`Master Mapping: ProdNo="${prodNoCol}", Style="${styleCol}", FOB="${fobCol}", Size="${sizeCol}", Qty="${qtyCol}"`);
+        }
+        
+        const style = normalizeValue(row[styleCol]);
+        const size = normalizeValue(row[sizeCol]);
+        const key = `${style}_${size}`;
+        
+        if (idx < 5) {
+          addLog(`  Master row ${idx + 1}: Style="${row[styleCol]}", Size="${row[sizeCol]}", FOB="${row[fobCol]}", Qty="${row[qtyCol]}"`);
+        }
+        
+        masterMap.set(key, {
+          prodNoCompany: row[prodNoCol] || '',
+          style: row[styleCol] || '',
+          fobCost: row[fobCol] || '',
+          size: row[sizeCol] || '',
+          shippedQty: row[qtyCol] || ''
+        });
+      });
+
+      addLog(`Master data mapped: ${masterMap.size} unique style-size combinations`);
+
+      // Compare each invoice item with master
+      finalInvoiceItems.forEach((item, idx) => {
+        if (!item.productId) return;
+        
+        const style = normalizeValue(item.productId);
+        const size = normalizeValue(item.size);
+        const key = `${style}_${size}`;
+        const masterItem = masterMap.get(key);
+        
+        // Debug log for first few items
+        if (idx < 5) {
+          addLog(`Comparing Item ${idx + 1}:`);
+          addLog(`  Invoice: Style="${item.productId}", Size="${item.size}", FOB="${item.fob}", Qty="${item.qty}"`);
+          addLog(`  Lookup key: "${key}"`);
+          if (masterItem) {
+            addLog(`  Master Found: Style="${masterItem.style}", Size="${masterItem.size}", FOB="${masterItem.fobCost}", Qty="${masterItem.shippedQty}"`);
+          } else {
+            addLog(`  Master: NOT FOUND`);
+          }
+        }
+        
+        const issues = [];
+        let status = 'Matched';
+        
+        if (!masterItem) {
+          issues.push('Not found in master data');
+          status = 'Missing';
+        } else {
+          // Compare PO# (if provided)
+          if (item.po && masterItem.prodNoCompany) {
+            const invPO = normalizeValue(item.po);
+            const masPO = normalizeValue(masterItem.prodNoCompany);
+            if (invPO && masPO && invPO !== masPO) {
+              issues.push(`PO# mismatch (Invoice: ${item.po}, Master: ${masterItem.prodNoCompany})`);
+              status = 'Issue';
+            }
+          }
+          
+          // Compare FOB - with detailed logging
+          const invFobStr = normalizeValue(item.fob).replace(/[^0-9.-]/g, '');
+          const masFobStr = normalizeValue(masterItem.fobCost).replace(/[^0-9.-]/g, '');
+          const invFob = parseFloat(invFobStr);
+          const masFob = parseFloat(masFobStr);
+          
+          if (invFobStr && masFobStr && !isNaN(invFob) && !isNaN(masFob)) {
+            const diff = Math.abs(invFob - masFob);
+            if (diff > 0.01) {
+              issues.push(`FOB mismatch (Invoice: ${item.fob}, Master: ${masterItem.fobCost}, Diff: ${diff.toFixed(2)})`);
+              status = 'Issue';
+              if (idx < 5) addLog(`  → FOB MISMATCH: ${invFob} vs ${masFob}`);
+            }
+          } else if (invFobStr || masFobStr) {
+            if (idx < 5) addLog(`  → FOB parse issue: Invoice="${invFobStr}" Master="${masFobStr}"`);
+          }
+          
+          // Compare Qty - with detailed logging
+          const invQtyStr = normalizeValue(item.qty).replace(/[^0-9.-]/g, '');
+          const masQtyStr = normalizeValue(masterItem.shippedQty).replace(/[^0-9.-]/g, '');
+          const invQty = parseFloat(invQtyStr);
+          const masQty = parseFloat(masQtyStr);
+          
+          if (invQtyStr && masQtyStr && !isNaN(invQty) && !isNaN(masQty)) {
+            const diff = Math.abs(invQty - masQty);
+            if (diff > 0.01) {
+              issues.push(`Quantity mismatch (Invoice: ${item.qty}, Master: ${masterItem.shippedQty}, Diff: ${diff.toFixed(2)})`);
+              status = 'Issue';
+              if (idx < 5) addLog(`  → QTY MISMATCH: ${invQty} vs ${masQty}`);
+            }
+          } else if (invQtyStr || masQtyStr) {
+            if (idx < 5) addLog(`  → Qty parse issue: Invoice="${invQtyStr}" Master="${masQtyStr}"`);
+          }
+        }
+        
+        results.push({
+          PRODNOCOMPANY: item.po,
+          STYLE: item.productId,
+          SIZE: item.size,
+          FOBCOST: item.fob,
+          SHIPPEDQTY: item.qty,
+          MASTER_FOBCOST: masterItem?.fobCost || '',
+          MASTER_SHIPPEDQTY: masterItem?.shippedQty || '',
+          STATUS: status,
+          ISSUES: issues.join(', ') || 'Good'
+        });
+      });
+
+      allResults.push({
+        fileName: invoiceFile.fileName,
+        results: results
+      });
+      
+      addLog(`✓ Reconciled ${results.length} items from ${invoiceFile.fileName}`);
+    });
+
+    setReconciliationResults(allResults);
+    addLog('✓ Reconciliation complete!');
+  };
+
+  const exportResults = () => {
+    const wb = XLSX.utils.book_new();
+    
+    reconciliationResults.forEach(fileResult => {
+      const wsData = [
+        ['PRODNOCOMPANY', 'STYLE', 'SIZE', 'FOBCOST', 'SHIPPEDQTY', 'MASTER_FOBCOST', 'MASTER_SHIPPEDQTY', 'STATUS', 'ISSUES']
+      ];
+      
+      fileResult.results.forEach(row => {
+        wsData.push([
+          row.PRODNOCOMPANY,
+          row.STYLE,
+          row.SIZE,
+          row.FOBCOST,
+          row.SHIPPEDQTY,
+          row.MASTER_FOBCOST,
+          row.MASTER_SHIPPEDQTY,
+          row.STATUS,
+          row.ISSUES
+        ]);
+      });
+      
+      const ws = XLSX.utils.aoa_to_sheet(wsData);
+      const sheetName = fileResult.fileName.substring(0, 30).replace(/[^a-zA-Z0-9]/g, '_');
+      XLSX.utils.book_append_sheet(wb, ws, sheetName);
+    });
+    
+    XLSX.writeFile(wb, 'Invoice_Reconciliation_Results.xlsx');
+  };
+
+  return (
+    <div className="min-h-screen bg-gradient-to-br from-blue-50 to-indigo-100 p-8">
+      <div className="max-w-7xl mx-auto">
+        <div className="bg-white rounded-2xl shadow-xl p-8">
+          <div className="flex justify-between items-start mb-8">
+            <div>
+              <h1 className="text-4xl font-bold text-gray-800 mb-2 flex items-center gap-3">
+                <FileText className="text-indigo-600" size={40} />
+                Invoice Reconciliation Tool
+              </h1>
+              <p className="text-gray-600">Compare invoice files (PDF/Excel/CSV) with master Excel data</p>
+            </div>
+            {(invoiceFiles.length > 0 || masterFile || reconciliationResults.length > 0) && (
+              <button
+                onClick={() => {
+                  setInvoiceFiles([]);
+                  setMasterFile(null);
+                  setInvoicesData([]);
+                  setMasterData([]);
+                  setReconciliationResults([]);
+                  setProcessLog([]);
+                  setError('');
+                }}
+                className="bg-gray-600 text-white px-6 py-3 rounded-lg hover:bg-gray-700 transition font-semibold"
+              >
+                Reset All
+              </button>
+            )}
+          </div>
+
+          {error && (
+            <div className="bg-red-50 border border-red-200 rounded-lg p-4 mb-6 flex items-start gap-3">
+              <AlertCircle className="text-red-600 flex-shrink-0 mt-0.5" size={20} />
+              <span className="text-red-700">{error}</span>
+            </div>
+          )}
+
+          <div className="grid md:grid-cols-2 gap-6 mb-6">
+            {/* Invoice Files Upload */}
+            <div className="border-2 border-dashed border-indigo-300 rounded-xl p-6 bg-indigo-50">
+              <h2 className="text-xl font-semibold text-gray-800 mb-2">Invoice Files</h2>
+              <p className="text-sm text-gray-600 mb-4">Upload PDF, Excel, or CSV files</p>
+              <label className="cursor-pointer block">
+                <input
+                  type="file"
+                  multiple
+                  accept=".xlsx,.xls,.pdf,.csv"
+                  onChange={(e) => handleInvoicesUpload(e.target.files)}
+                  className="hidden"
+                />
+                <div className="bg-white border-2 border-indigo-400 rounded-lg p-6 text-center hover:bg-indigo-50 transition">
+                  <Upload className="mx-auto text-indigo-600 mb-2" size={32} />
+                  <p className="text-gray-700 font-medium">Click to upload</p>
+                  <p className="text-sm text-gray-500 mt-1">PDF, Excel, CSV</p>
+                </div>
+              </label>
+              {invoiceFiles.length > 0 && (
+                <div className="mt-4 max-h-60 overflow-y-auto">
+                  <p className="text-sm font-medium text-gray-700 mb-2">{invoiceFiles.length} file(s):</p>
+                  {Array.from(invoiceFiles).map((file, idx) => (
+                    <div key={idx} className="text-sm text-gray-600 bg-white rounded px-3 py-2 mb-1 flex items-center gap-2">
+                      <FileText size={16} className="text-indigo-600" />
+                      {file.name}
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+
+            {/* Master Excel Upload */}
+            <div className="border-2 border-dashed border-green-300 rounded-xl p-6 bg-green-50">
+              <h2 className="text-xl font-semibold text-gray-800 mb-2">Master Excel File</h2>
+              <p className="text-sm text-gray-600 mb-4">Fixed format: PRODNOCOMPANY, STYLE, FOBCOST, SIZE, SHIPPEDQTY</p>
+              <label className="cursor-pointer block">
+                <input
+                  type="file"
+                  accept=".xlsx,.xls"
+                  onChange={(e) => e.target.files[0] && handleMasterUpload(e.target.files[0])}
+                  className="hidden"
+                />
+                <div className="bg-white border-2 border-green-400 rounded-lg p-6 text-center hover:bg-green-50 transition">
+                  <Upload className="mx-auto text-green-600 mb-2" size={32} />
+                  <p className="text-gray-700 font-medium">Click to upload</p>
+                  <p className="text-sm text-gray-500 mt-1">Excel file</p>
+                </div>
+              </label>
+              {masterFile && (
+                <div className="mt-4">
+                  <p className="text-sm font-medium text-gray-700 mb-2">Master file:</p>
+                  <div className="text-sm text-gray-600 bg-white rounded px-3 py-2 flex items-center gap-2">
+                    <FileText size={16} className="text-green-600" />
+                    {masterFile.name}
+                  </div>
+                  <p className="text-xs text-gray-500 mt-2">{masterData.length} rows</p>
+                </div>
+              )}
+            </div>
+          </div>
+
+          {/* Process Log */}
+          {processLog.length > 0 && (
+            <div className="bg-gray-50 rounded-lg p-4 mb-6 max-h-40 overflow-y-auto">
+              <p className="text-sm font-semibold text-gray-700 mb-2">Process Log:</p>
+              {processLog.map((log, idx) => (
+                <p key={idx} className="text-xs text-gray-600 font-mono">{log}</p>
+              ))}
+            </div>
+          )}
+
+          <button
+            onClick={reconcileData}
+            disabled={loading || invoicesData.length === 0 || masterData.length === 0}
+            className="w-full bg-indigo-600 text-white font-semibold py-4 rounded-lg hover:bg-indigo-700 transition disabled:bg-gray-300 disabled:cursor-not-allowed text-lg mb-6"
+          >
+            {loading ? 'Processing...' : 'Reconcile Invoices'}
+          </button>
+
+          {/* Results */}
+          {reconciliationResults.length > 0 && (
+            <div className="bg-gray-50 rounded-xl p-6">
+              <div className="flex justify-between items-center mb-6">
+                <h2 className="text-2xl font-bold text-gray-800">Reconciliation Results</h2>
+                <button
+                  onClick={exportResults}
+                  className="flex items-center gap-2 bg-green-600 text-white px-6 py-3 rounded-lg hover:bg-green-700 transition font-semibold"
+                >
+                  <Download size={20} />
+                  Export to Excel
+                </button>
+              </div>
+              
+              <div className="space-y-6">
+                {reconciliationResults.map((fileResult, idx) => {
+                  const issueCount = fileResult.results.filter(r => r.STATUS !== 'Matched').length;
+                  const matchCount = fileResult.results.filter(r => r.STATUS === 'Matched').length;
+                  
+                  return (
+                    <div key={idx} className="bg-white rounded-lg border-2 border-gray-200 p-6">
+                      <div className="flex items-start gap-3 mb-4">
+                        <FileText className="text-indigo-600 flex-shrink-0 mt-1" size={28} />
+                        <div className="flex-1">
+                          <h3 className="font-bold text-gray-800 text-lg">{fileResult.fileName}</h3>
+                          <div className="flex gap-6 mt-2 text-sm">
+                            <span className="text-green-600 font-medium">✓ Matched: {matchCount}</span>
+                            {issueCount > 0 && (
+                              <span className="text-red-600 font-medium">✗ Issues: {issueCount}</span>
+                            )}
+                            <span className="text-gray-600">Total: {fileResult.results.length}</span>
+                          </div>
+                        </div>
+                      </div>
+
+                      <div className="overflow-x-auto">
+                        <table className="w-full text-sm">
+                          <thead className="bg-gray-100">
+                            <tr>
+                              <th className="px-3 py-2 text-left font-semibold">PO#</th>
+                              <th className="px-3 py-2 text-left font-semibold">STYLE</th>
+                              <th className="px-3 py-2 text-left font-semibold">SIZE</th>
+                              <th className="px-3 py-2 text-left font-semibold">FOB</th>
+                              <th className="px-3 py-2 text-left font-semibold">QTY</th>
+                              <th className="px-3 py-2 text-left font-semibold">STATUS</th>
+                              <th className="px-3 py-2 text-left font-semibold">ISSUES</th>
+                            </tr>
+                          </thead>
+                          <tbody>
+                            {fileResult.results.slice(0, 50).map((row, rIdx) => (
+                              <tr key={rIdx} className={`border-t ${row.STATUS === 'Matched' ? 'bg-green-50' : 'bg-red-50'}`}>
+                                <td className="px-3 py-2">{row.PRODNOCOMPANY}</td>
+                                <td className="px-3 py-2">{row.STYLE}</td>
+                                <td className="px-3 py-2">{row.SIZE}</td>
+                                <td className="px-3 py-2">{row.FOBCOST}</td>
+                                <td className="px-3 py-2">{row.SHIPPEDQTY}</td>
+                                <td className="px-3 py-2">
+                                  {row.STATUS === 'Matched' ? (
+                                    <span className="text-green-700 font-medium flex items-center gap-1">
+                                      <CheckCircle size={16} /> Good
+                                    </span>
+                                  ) : (
+                                    <span className="text-red-700 font-medium">{row.STATUS}</span>
+                                  )}
+                                </td>
+                                <td className="px-3 py-2 text-xs">{row.ISSUES}</td>
+                              </tr>
+                            ))}
+                          </tbody>
+                        </table>
+                        {fileResult.results.length > 50 && (
+                          <p className="text-sm text-gray-600 mt-4 text-center">
+                            Showing 50 of {fileResult.results.length} rows. Export to see all results.
+                          </p>
+                        )}
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            </div>
+          )}
+        </div>
+      </div>
+    </div>
+  );
+}
